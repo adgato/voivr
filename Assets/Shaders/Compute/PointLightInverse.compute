@@ -1,0 +1,200 @@
+#pragma kernel CopyLinear
+#pragma kernel UpPass
+#pragma kernel DownPass
+
+#pragma use_dxc
+#pragma require wavebasic
+
+#include "IndirectState.cginc"
+#include "Util.cginc"
+#include "Assets/Shaders/ToneMapUtil.cginc"
+#include "Assets/Shaders/Depth/DepthUtil.cginc"
+
+Texture2D image;
+Texture2D<float> depthMap;
+Texture2D<float2> normalMap;
+
+float4x4 _PCAPI_EyeToWorld;
+
+float3 blackOffset;
+
+uint lightCount;
+StructuredBuffer<float3> lightWorldPos;
+
+RWStructuredBuffer<float2x3> albedoLightMap;
+RWStructuredBuffer<float3> linearImage;
+RWStructuredBuffer<float> distanceTerms;
+
+
+uint imageWidth;
+uint imageHeight;
+
+uint lod;
+uint maxLod;
+
+SamplerState sampler_linear_clamp;
+
+#define EPSILON 1.0E-9
+
+[numthreads(GroupSize, 1, 1)]
+void CopyLinear(uint id : SV_DispatchThreadID)
+{
+    if (id.x >= imageWidth * imageHeight)
+        return;
+
+    uint2 coord = RemDiv(id.x, imageWidth);
+
+    // TODO - this is outdated
+    float2 view = (coord - _PCAPI_PrinciplePoint[0].xy) / _PCAPI_FocalLength[0].xy;
+
+    float2 depthUV = view * _Depth_FocalLength[0].xy + _Depth_PrinciplePoint[0].xy;
+
+    float linearDepth = depthMap.SampleLevel(sampler_linear_clamp, depthUV, 0);
+    float3 normal = DecodeNormal(normalMap.SampleLevel(sampler_linear_clamp, depthUV, 0));
+
+    float4 viewPos = float4(view * linearDepth, linearDepth, 1);
+
+    float3 worldNormal = mul((float3x3)_PCAPI_EyeToWorld, normal);
+    float4 worldPos = mul(_PCAPI_EyeToWorld, viewPos);
+
+    worldPos /= worldPos.w;
+
+    float sqrDist = 1E9;
+    float3 nearestDisp = 0;
+
+    for (uint i = 0; i < lightCount; ++i)
+    {
+        float3 disp = lightWorldPos[i] - worldPos.xyz;
+        float d2 = dot(disp, disp);
+        if (d2 < sqrDist)
+        {
+            sqrDist = d2;
+            nearestDisp = disp;
+        }
+    }
+
+    float3 colour = image[coord].rgb;
+    bool3 linearColourValid = colour < 254.5 / 255.0;
+    float3 linearColour = PCAPIToneMapInv(colour);
+
+    float cosTheta = dot(normalize(nearestDisp), worldNormal);
+    float distTerm = sqrDist / max(cosTheta, EPSILON);
+
+    bool3 sampleValid = linearColourValid && cosTheta > EPSILON;
+    float3 ratio = linearColour * distTerm * sampleValid;
+
+    linearImage[id.x] = linearColour;
+
+    distanceTerms[id.x] = cosTheta > EPSILON ? distTerm : -1;
+    albedoLightMap[id.x] = float2x3(ratio, sampleValid);
+}
+
+[numthreads(GroupSize, 1, 1)]
+void UpPass(uint id : SV_DispatchThreadID)
+{
+    uint2 coarseShape = int2(imageWidth, imageHeight) / (1 << lod);
+    if (id.x >= coarseShape.x * coarseShape.y)
+        return;
+
+    uint2 fineShape = int2(imageWidth, imageHeight) / (1 << max(0, lod - 1));
+
+    uint size = imageWidth * imageHeight;
+    uint coarseOffset = (size - (size >> (2 * lod))) * 4 / 3;
+    uint fineOffset = (size - (size >> (2 * max(0, lod - 1)))) * 4 / 3;
+
+    uint2 coarseCoord = RemDiv(id.x, coarseShape.x);
+    uint2 fineCoord = 2 * coarseCoord;
+
+    coarseOffset += coarseCoord.y * coarseShape.x + coarseCoord.x;
+    fineOffset += fineCoord.y * fineShape.x + fineCoord.x;
+
+    float2x3 s = 0;
+    s += albedoLightMap[fineOffset + 0 * fineShape.x + 0];
+    s += albedoLightMap[fineOffset + 0 * fineShape.x + 1];
+    s += albedoLightMap[fineOffset + 1 * fineShape.x + 0];
+    s += albedoLightMap[fineOffset + 1 * fineShape.x + 1];
+
+    albedoLightMap[coarseOffset] = s;
+}
+
+[numthreads(GroupSize, 1, 1)]
+void DownPass(uint id : SV_DispatchThreadID)
+{
+    uint2 coarseShape = int2(imageWidth, imageHeight) / (1 << lod);
+    if (id.x >= coarseShape.x * coarseShape.y)
+        return;
+
+    uint2 fineShape = int2(imageWidth, imageHeight) / (1 << max(0, lod - 1));
+
+    uint size = imageWidth * imageHeight;
+    uint coarseOffset = (size - (size >> (2 * lod))) * 4 / 3;
+    uint fineOffset = (size - (size >> (2 * max(0, lod - 1)))) * 4 / 3;
+
+    int2 coarseCoord = RemDiv(id.x, coarseShape.x);
+    uint2 fineCoord = 2 * coarseCoord;
+
+    float2x3 s = 0.0;
+    [unroll]
+    for (int i = -1; i <= 1; ++i)
+    {
+        uint row = clamp(coarseCoord.y + i, 0, coarseShape.y - 1);
+        [unroll]
+        for (int j = -1; j <= 1; ++j)
+        {
+            uint col = clamp(coarseCoord.x + j, 0, coarseShape.x - 1);
+            s += albedoLightMap[coarseOffset + row * coarseShape.x + col];
+        }
+    }
+    s /= 9;
+
+    if (lod == 0)
+    {
+        coarseOffset += coarseCoord.y * coarseShape.x + coarseCoord.x;
+
+        float distTerm = distanceTerms[coarseOffset];
+
+        if (distTerm <= EPSILON || maxLod == 0)
+            return;
+
+        float3 predictedRatio = s[0] / max(s[1], EPSILON);
+        bool3 predictedValid = s[1] > EPSILON && predictedRatio > EPSILON;
+
+        float2x3 original = albedoLightMap[coarseOffset];
+        float3 originalRatio = original[0];
+        bool3 originalValid = original[1] > 0.5;
+
+        // do we have original samples for ratio correction
+
+        float3 correctionRatio = originalRatio / max(predictedRatio, EPSILON);
+        float3 correctionValid = predictedValid && originalValid;
+
+        float totalValid = correctionValid.r + correctionValid.g + correctionValid.b;
+
+        float rescale = 1;
+        if (totalValid > 0)
+        {
+            correctionRatio *= correctionValid / totalValid;
+            rescale = correctionRatio.r + correctionRatio.g + correctionRatio.b;
+        }
+
+        // do we have predicted samples, if not, go w/ originals
+
+        float3 originalColour = linearImage[coarseOffset];
+        float3 predictedColour = predictedRatio / distTerm * rescale;
+
+        bool3 usePredicted = predictedValid && !originalValid;
+        linearImage[coarseOffset] = usePredicted ? predictedColour : originalColour;
+    }
+    else
+    {
+        fineOffset += fineCoord.y * fineShape.x + fineCoord.x;
+
+        // inverse square weighting on samples
+        s /= 16;
+
+        albedoLightMap[fineOffset + 0 * fineShape.x + 0] = albedoLightMap[fineOffset + 0 * fineShape.x + 0] + s;
+        albedoLightMap[fineOffset + 0 * fineShape.x + 1] = albedoLightMap[fineOffset + 0 * fineShape.x + 1] + s;
+        albedoLightMap[fineOffset + 1 * fineShape.x + 0] = albedoLightMap[fineOffset + 1 * fineShape.x + 0] + s;
+        albedoLightMap[fineOffset + 1 * fineShape.x + 1] = albedoLightMap[fineOffset + 1 * fineShape.x + 1] + s;
+    }
+}

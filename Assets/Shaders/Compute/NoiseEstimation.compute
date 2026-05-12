@@ -1,0 +1,89 @@
+#pragma kernel SelectCandidates
+#pragma kernel UpdateCandidateState
+#pragma kernel UpdateNoiseModelState
+#pragma kernel PreviewCandidates
+
+#pragma use_dxc
+#pragma require wavebasic
+
+#include "IndirectState.cginc"
+#include "Assets/Shaders/ToneMapUtil.cginc"
+#include "Util.cginc"
+
+
+uint tileWidth;
+uint tileHeight;
+uint candidateCapacity;
+StructuredBuffer<float3> tileMetrics;
+RWStructuredBuffer<float3> dest;
+RWTexture2D<float4> destImage;
+
+RWStructuredBuffer<uint> candidateTiles;
+
+[numthreads(GroupSize, 1, 1)]
+void SelectCandidates(const uint id : SV_DispatchThreadID)
+{
+    if (id.x >= tileWidth * tileHeight)
+        return;
+
+    const float epsilon = 0.5 / 255.0;
+
+    float3 rangeMinMax = tileMetrics[id.x];
+    bool isCandidate = rangeMinMax.x < 0.05 && rangeMinMax.y > epsilon && rangeMinMax.z < 1 - epsilon;
+
+    uint candCount = WaveActiveCountBits(isCandidate);
+    uint localIdx = WavePrefixCountBits(isCandidate);
+
+    uint waveOffset = 0;
+    if (WaveIsFirstLane())
+        InterlockedAdd(rwUint[CandidateEnd], candCount, waveOffset);
+    waveOffset = WaveReadLaneFirst(waveOffset);
+
+    if (isCandidate)
+        candidateTiles[(waveOffset + localIdx) % candidateCapacity] = id.x;
+}
+
+[numthreads(1, 1, 1)]
+void UpdateCandidateState()
+{
+    uint oldCandidateCount = rwUint[CandidateStart];
+    uint newCandidateCount = rwUint[CandidateEnd];
+
+    uint diff = min(newCandidateCount - oldCandidateCount, candidateCapacity);
+
+    rwUint[CandidateStart] = newCandidateCount - diff;
+
+    indirectArgs[ReduceGroupThreads] = uint3(diff, 1, 1);
+    indirectArgs[GroupThreads] = uint3((diff * ReduceGroupSize + GroupSize - 1) / GroupSize, 1, 1);
+}
+
+[numthreads(GroupSize, 1, 1)]
+void PreviewCandidates(const uint id : SV_DispatchThreadID)
+{
+    uint start = rUint[CandidateStart];
+    uint end = rUint[CandidateEnd];
+
+    if (id.x >= end - start)
+        return;
+
+    uint idx = candidateTiles[(id.x + start) % candidateCapacity];
+    destImage[RemDiv(idx, tileWidth)] = float4(0, 1, 0, 1);
+}
+
+[numthreads(1, 1, 1)]
+void UpdateNoiseModelState()
+{
+    rwUint[CandidateStart] = rwUint[CandidateEnd];
+
+    float3 sumWeight = rwFloat3[SumWeight];
+    float3 sumVar = rwFloat3[SumVar];
+    float3 sumMeanVar = rwFloat3[SumMeanVar];
+    float3 sumWeightMean = rwFloat3[SumWeightMean];
+    float3 sumWeightMean2 = rwFloat3[SumWeightMean2];
+
+    float3 beta1 = (sumWeight * sumMeanVar - sumWeightMean * sumVar) / (sumWeight * sumWeightMean2 - sumWeightMean * sumWeightMean);
+    float3 beta0 = (sumVar - beta1 * sumWeightMean) / sumWeight;
+
+    rwFloat3[NoiseAlpha] = max(0, beta0 + beta1) * (1.0 / TM_VARSCALE);
+    rwFloat3[NoiseBeta] = max(0, beta0) * (1.0 / TM_VARSCALE);
+}

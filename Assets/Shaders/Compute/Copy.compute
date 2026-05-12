@@ -1,0 +1,72 @@
+#pragma kernel Copy
+#pragma kernel CopyFromTexture
+#pragma kernel CopyToTexture
+#pragma kernel ClearTexture
+
+#include "Util.cginc"
+
+float3 _AdjustHSV;
+
+uint n;
+StructuredBuffer<uint> x;
+RWStructuredBuffer<uint> y;
+
+uint imageWidth;
+uint imageHeight;
+Texture2D srcImage;
+RWTexture2D<float4> destImage;
+StructuredBuffer<float3> src;
+RWStructuredBuffer<float3> dest;
+
+float3 rgb2hsv(float3 c)
+{
+    float4 K = float4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    float4 p = lerp(float4(c.bg, K.wz), float4(c.gb, K.xy), step(c.b, c.g));
+    float4 q = lerp(float4(p.xyw, c.r), float4(c.r, p.yzx), step(p.x, c.r));
+    float d = q.x - min(q.w, q.y);
+    float e = 1.0e-10;
+    return float3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+}
+
+float3 hsv2rgb(float3 c)
+{
+    float4 K = float4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+    float3 p = abs(frac(c.xxx + K.xyz) * 6.0 - K.www);
+    return c.z * lerp(K.xxx, saturate(p - K.xxx), c.y);
+}
+
+[numthreads(GroupSize, 1, 1)]
+void Copy(const uint id : SV_DispatchThreadID)
+{
+    if (id.x >= n)
+        return;
+    y[id.x] = x[id.x];
+}
+
+[numthreads(GroupSize, 1, 1)]
+void CopyFromTexture(const uint id : SV_DispatchThreadID)
+{
+    if (id.x >= imageWidth * imageHeight)
+        return;
+    float3 col = srcImage[RemDiv(id.x, imageWidth)].rgb;
+    float3 hsv = rgb2hsv(col);
+    hsv.x = frac(hsv.x + _AdjustHSV.x);
+    hsv.yz *= _AdjustHSV.yz;
+    dest[id.x] = hsv2rgb(hsv);
+}
+
+[numthreads(GroupSize, 1, 1)]
+void CopyToTexture(const uint id : SV_DispatchThreadID)
+{
+    if (id.x >= imageWidth * imageHeight)
+        return;
+    destImage[RemDiv(id.x, imageWidth)] = float4(pow(src[id.x], 1.0 / 2.2), 1);
+}
+
+[numthreads(GroupSize, 1, 1)]
+void ClearTexture(const uint id : SV_DispatchThreadID)
+{
+    if (id.x >= imageWidth * imageHeight)
+        return;
+    destImage[RemDiv(id.x, imageWidth)] = 0;
+}

@@ -1,0 +1,27 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 66b78d796efef733a99d5f24bdf39d85, type: 3}
+  m_Name: ComputeShaders
+  m_EditorClassIdentifier: 
+  Copy: {fileID: 7200000, guid: f2d4bd8240a94521b3d7aff905312089, type: 3}
+  NoiseTiles: {fileID: 7200000, guid: adfc31959cd34a5eb5f98f011b053e8b, type: 3}
+  NoiseEstimation: {fileID: 7200000, guid: 86283f22cb4f4fc8a644e701d61f2870, type: 3}
+  LightProbe: {fileID: 7200000, guid: 4b5848a0ffa542388334d7a0d80c499e, type: 3}
+  PointLightInverse: {fileID: 7200000, guid: 0f20fbedaa9f47a5bb8f69dd08fa8db2, type: 3}
+  EnvShadowMap: {fileID: 7200000, guid: fc696ee582e44ea18a5e8cfd78134337, type: 3}
+  ShadowMap: {fileID: 7200000, guid: 2dcfe5dcdab5494989edfe42260fa08a, type: 3}
+  RoomBoundFinder: {fileID: 7200000, guid: 9837f292fd0f4961ad71111efa84a494, type: 3}
+  PointCloudGen: {fileID: 7200000, guid: 06d8334292cfdb56e855472c7a102ae7, type: 3}
+  PointCloudRaycast: {fileID: 7200000, guid: 99edc2b478af4cf389c762ce53d6b017, type: 3}
+  ColourTracker: {fileID: 7200000, guid: 222dad3ad55f4844bd31c63e335d24e6, type: 3}
+  DepthBilateral: {fileID: 2100000, guid: c453467e068e439dba7fa52135030fe2, type: 2}
+  DepthNormal: {fileID: 2100000, guid: e864347a5a411f7bca3ba78bf0aa103b, type: 2}

@@ -1,0 +1,206 @@
+#pragma kernel UpdateBasisPoints
+#pragma kernel GetClusters
+#pragma kernel GetBounds
+#pragma kernel ColourPoints
+
+#pragma use_dxc
+#pragma require wavebasic
+
+#include "Util.cginc"
+#include "Assets/Shaders/Depth/DepthUtil.cginc"
+
+StructuredBuffer<float3> dataPoints;
+RWStructuredBuffer<float3> principleVectors;
+RWStructuredBuffer<float3> updateBasisPoints;
+RWStructuredBuffer<float3> updateBasisNormals;
+
+uint pointCapacity;
+uint pointCount;
+uint stepSize;
+uint offset;
+
+#define Cluster1 0
+#define Cluster2 1
+#define PointMin 2
+#define PointMax 3
+
+// assuming subgroupsize <= 64. its 64 on Quest 3.
+groupshared float3 groupData[64];
+
+void ShareWithGroup(float3 sum, uint tidx, uint waveid, float3 reset)
+{
+    if (waveid == 0 && tidx >= ReduceGroupSize / WaveGetLaneCount())
+        groupData[tidx] = reset;
+
+    if (WaveIsFirstLane())
+        groupData[waveid] = sum;
+}
+
+
+[numthreads(GroupSize, 1, 1)]
+void UpdateBasisPoints(uint id : SV_DispatchThreadID)
+{
+    if (id.x >= _Depth_Width * _Depth_Height / (stepSize * stepSize))
+        return;
+
+    float2 coord = RemDiv(id.x, _Depth_Width / stepSize) * stepSize;
+    // ignore outer regions which can be badly warped
+    coord = 0.75 * coord + 0.125 * float2(_Depth_Width, _Depth_Height);
+
+    float4 worldPosDepth = DepthScreenToWorld(coord, 0);
+    if (worldPosDepth.w > 0.5)
+    {
+        const uint eyeIndex = 0;
+        uint idx = (pointCount + id.x) % pointCapacity;
+        updateBasisPoints[idx] = worldPosDepth.xyz;
+        updateBasisNormals[idx] = DepthScreenToWorldNormal(coord, eyeIndex);
+    }
+}
+
+[numthreads(GroupSize, 1, 1)]
+void ColourPoints(uint id : SV_DispatchThreadID)
+{
+    if (id.x >= _PCAPI_Width * _PCAPI_Height / (stepSize * stepSize))
+        return;
+
+    const uint laneCount = WaveGetLaneCount();
+    const uint laneIdx = WaveGetLaneIndex();
+
+    uint tileIdx = (id.x - laneIdx) / laneCount;
+    uint2 subtile = RemDiv(laneIdx, 8);
+
+    uint2 tileCoord = RemDiv(tileIdx, _PCAPI_Width / (stepSize * 8));
+    uint2 reducedCoord = tileCoord * uint2(8, laneCount / 8) + subtile;
+    uint2 coord = reducedCoord * stepSize + RemDiv(offset, stepSize);
+
+    const uint eyeIndex = 0;
+
+    float2 depthCoord = PCAPIToDepthScreen(coord, eyeIndex);
+
+    float4 worldPos = DepthScreenToWorld(depthCoord, eyeIndex);
+    float3 colour = dataPoints[coord.y * _PCAPI_Width + coord.x];
+
+    updateBasisPoints[id.x] = worldPos.xyz;
+    updateBasisNormals[id.x] = colour * 2 - 1;
+}
+
+
+[numthreads(ReduceGroupSize, 1, 1)]
+void GetClusters(uint tid : SV_GroupThreadID)
+{
+    uint size = min(pointCount, pointCapacity);
+
+    float3 cluster1 = principleVectors[Cluster1];
+    float3 cluster2 = principleVectors[Cluster2];
+
+    float3 localSum1 = 0;
+    float3 localSum2 = 0;
+    for (uint i = tid.x; i < size; i += ReduceGroupSize)
+    {
+        float3 dir = dataPoints[i];
+
+        float3 alignemt = float3(dot(dir, cluster1), dir.y, dot(dir, cluster2));
+        float3 absAlign = abs(alignemt);
+
+        float3 nearest = absAlign.xyz > absAlign.zxy && absAlign.xyz > absAlign.yzx;
+
+        dir.y = 0;
+        localSum1 += nearest.x * sign(alignemt.x) * dir;
+        localSum2 += nearest.z * sign(alignemt.z) * dir;
+    }
+
+    float3 sum = WaveActiveSum(localSum1);
+    uint waveid = tid.x / WaveGetLaneCount();
+    ShareWithGroup(sum, tid.x, waveid, 0);
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (waveid == 0)
+    {
+        sum = normalize(WaveActiveSum(groupData[tid.x]));
+        if (tid.x == 0)
+        {
+            principleVectors[Cluster1] = sum;
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    sum = WaveActiveSum(localSum2);
+    ShareWithGroup(sum, tid.x, waveid, 0);
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (waveid == 0)
+    {
+        sum = normalize(WaveActiveSum(groupData[tid.x]));
+        if (tid.x == 0)
+        {
+            principleVectors[Cluster2] = sum;
+        }
+    }
+}
+
+[numthreads(ReduceGroupSize, 1, 1)]
+void GetBounds(uint tid : SV_GroupThreadID)
+{
+    uint size = min(pointCount, pointCapacity);
+
+    float3 minRoom = 99999;
+    float3 maxRoom = -99999;
+
+    float3 up = float3(0, 1, 0);
+    float3 fwd = principleVectors[Cluster1];
+    float3 rht = principleVectors[Cluster2];
+
+    const float PI = 3.14159265359;
+
+    float theta1 = atan2(fwd.z, fwd.x);
+    float theta2 = atan2(rht.z, rht.x);
+    float theta = (theta1 + theta2) * 0.5 + PI * 0.25;
+
+    float s, c;
+    sincos(theta, s, c);
+    fwd = float3(c, 0, s);
+    rht = float3(s, 0, -c);
+
+    for (uint i = tid.x; i < size; i += ReduceGroupSize)
+    {
+        float3 worldPoint = dataPoints[i];
+        float3 basisPoint = float3(dot(rht, worldPoint), dot(up, worldPoint), dot(fwd, worldPoint));
+
+        minRoom = min(minRoom, basisPoint);
+        maxRoom = max(maxRoom, basisPoint);
+    }
+
+    float3 sum = WaveActiveMin(minRoom);
+    uint waveid = tid.x / WaveGetLaneCount();
+    ShareWithGroup(sum, tid.x, waveid, 0);
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (waveid == 0)
+    {
+        sum = WaveActiveMin(groupData[tid.x]);
+        if (tid.x == 0)
+        {
+            principleVectors[PointMin] = sum;
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    sum = WaveActiveMax(maxRoom);
+    ShareWithGroup(sum, tid.x, waveid, 0);
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (waveid == 0)
+    {
+        sum = WaveActiveMax(groupData[tid.x]);
+        if (tid.x == 0)
+        {
+            principleVectors[PointMax] = sum;
+        }
+    }
+}

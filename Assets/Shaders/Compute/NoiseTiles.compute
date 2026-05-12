@@ -1,0 +1,213 @@
+#pragma kernel TileCandidateMeanVar
+#pragma kernel TileGradMinMax
+#pragma kernel TileMetrics
+
+#pragma use_dxc
+#pragma require wavebasic
+
+#include "IndirectState.cginc"
+#include "Util.cginc"
+
+StructuredBuffer<float3> src;
+StructuredBuffer<float3> src2;
+RWStructuredBuffer<float3> dest;
+RWStructuredBuffer<float3> dest2;
+
+StructuredBuffer<uint> candidateTiles;
+uint candidateCapacity;
+
+uint destIdx;
+float sumDir;
+
+uint imageWidth;
+uint imageHeight;
+
+uint FlattenIndex(uint idx)
+{
+    uint2 candidate = RemDiv(idx, 1024);
+    uint2 tile = RemDiv(candidate.y, imageWidth / 32);
+    uint2 block = RemDiv(candidate.x, 64);
+    uint2 subtile = RemDiv(block.y, 4) * 8 + RemDiv(block.x, 8);
+
+    return (tile.y * 32 + subtile.y) * imageWidth + tile.x * 32 + subtile.x;
+}
+
+uint FlattenCandidateIndex(uint idx, uint start)
+{
+    uint2 candidate = RemDiv(idx, 1024);
+    uint2 tile = RemDiv(candidateTiles[(candidate.y + start) % candidateCapacity], imageWidth / 32);
+    uint2 subtile = RemDiv(candidate.x, 32);
+
+    return (tile.y * 32 + subtile.y) * imageWidth + tile.x * 32 + subtile.x;
+}
+
+
+
+// assuming subgroupsize <= 64. its 64 on Quest 3.
+groupshared float3 groupData[64];
+
+void ShareWithGroup(float3 sum, uint tidx, uint waveid, float3 reset)
+{
+    if (waveid == 0 && tidx >= ReduceGroupSize / WaveGetLaneCount())
+        groupData[tidx] = reset;
+
+    if (WaveIsFirstLane())
+        groupData[waveid] = sum;
+}
+
+
+
+[numthreads(ReduceGroupSize, 1, 1)]
+void TileCandidateMeanVar(uint id : SV_DispatchThreadID, uint tid : SV_GroupThreadID, uint gid : SV_GroupID)
+{
+    // tiles are 32x32. each group processes an individual tile.
+
+    uint start = rUint[CandidateStart];
+
+    uint idx = FlattenCandidateIndex(id.x, start);
+    uint candIdx = (gid.x + start) % candidateCapacity;
+
+    uint waveid = tid.x / WaveGetLaneCount();
+    float3 colour = src[idx];
+    float3 mean = WaveActiveSum(colour);
+    ShareWithGroup(mean, tid.x, waveid, 0);
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (waveid == 0)
+    {
+        mean = WaveActiveSum(groupData[tid.x]) / ReduceGroupSize;
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    float3 corr = WaveActiveSum(colour * colour);
+    ShareWithGroup(corr, tid.x, waveid, 0);
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (waveid == 0)
+    {
+        corr = WaveActiveSum(groupData[tid.x]) / (ReduceGroupSize - 1);
+        if (tid.x == 0)
+        {
+            const float ratio = float(ReduceGroupSize) / float(ReduceGroupSize - 1);
+            dest[candIdx] = mean;
+            dest2[candIdx] = corr - mean * mean * ratio;
+        }
+    }
+}
+
+[numthreads(ReduceGroupSize, 1, 1)]
+void TileGradMinMax(uint id : SV_DispatchThreadID, uint tid : SV_GroupThreadID, uint gid : SV_GroupID)
+{
+    // tiles are 32x32, but laid out flat in memory. each group processes an individual tile.
+
+    float3 colour = src[FlattenIndex(id.x)];
+
+    uint waveid = tid.x / WaveGetLaneCount();
+
+    float3 tileMin = float3(WaveActiveMin(colour.r), WaveActiveMin(colour.g), WaveActiveMin(colour.b));
+    ShareWithGroup(tileMin, tid.x, waveid, 1);
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (waveid == 0)
+    {
+        tileMin = float3(
+            WaveActiveMin(groupData[tid.x].x),
+            WaveActiveMin(groupData[tid.x].y),
+            WaveActiveMin(groupData[tid.x].z));
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    float3 tileMax = float3(WaveActiveMax(colour.r), WaveActiveMax(colour.g), WaveActiveMax(colour.b));
+    ShareWithGroup(tileMax, tid.x, waveid, 0);
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (waveid == 0)
+    {
+        tileMax = float3(
+            WaveActiveMax(groupData[tid.x].x),
+            WaveActiveMax(groupData[tid.x].y),
+            WaveActiveMax(groupData[tid.x].z));
+
+        if (tid.x == 0)
+        {
+            float3 range = tileMax - tileMin;
+            float maxRange = max(max(range.r, range.g), range.b);
+            float minAll = min(min(tileMin.r, tileMin.g), tileMin.b);
+            float maxAll = max(max(tileMax.r, tileMax.g), tileMax.b);
+            dest[gid.x] = float3(maxRange, minAll, maxAll);
+        }
+    }
+}
+
+float3 SumValue(uint waveid, uint tidx, float3 value)
+{
+    value = WaveActiveSum(value);
+    ShareWithGroup(value, tidx, waveid, 0);
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (waveid == 0)
+    {
+        value = WaveActiveSum(groupData[tidx]);
+    }
+
+    return value;
+}
+
+[numthreads(ReduceGroupSize, 1, 1)]
+void TileMetrics(uint tid : SV_GroupThreadID)
+{
+    // one group responsible for summing the entire array
+    // works best when array size on a similar order of magnitude as group size
+
+    uint start = rUint[CandidateStart];
+    uint size = rUint[CandidateEnd] - start;
+
+    float3 sumWeight = 0;
+    float3 sumVar = 0;
+    float3 sumMeanVar = 0;
+    float3 sumWeightMean = 0;
+    float3 sumWeightMean2 = 0;
+
+    for (uint i = tid.x; i < size; i += ReduceGroupSize)
+    {
+        uint idx = (i + start) % candidateCapacity;
+        float3 mean = src[idx];
+        float3 var = src2[idx];
+
+        float3 weight = (1 - mean) * (1 - mean) * (1 - mean);
+
+        sumWeight += weight;
+        sumVar += var;
+        sumMeanVar += mean * var;
+        sumWeightMean += weight * mean;
+        sumWeightMean2 += weight * mean * mean;
+    }
+
+    uint waveid = tid.x / WaveGetLaneCount();
+
+    sumWeight = SumValue(waveid, tid.x, sumWeight);
+    GroupMemoryBarrierWithGroupSync();
+    sumVar = SumValue(waveid, tid.x, sumVar);
+    GroupMemoryBarrierWithGroupSync();
+    sumMeanVar = SumValue(waveid, tid.x, sumMeanVar);
+    GroupMemoryBarrierWithGroupSync();
+    sumWeightMean = SumValue(waveid, tid.x, sumWeightMean);
+    GroupMemoryBarrierWithGroupSync();
+    sumWeightMean2 = SumValue(waveid, tid.x, sumWeightMean2);
+
+    if (tid.x == 0)
+    {
+        rwFloat3[SumWeight] += sumDir * sumWeight;
+        rwFloat3[SumVar] += sumDir * sumVar;
+        rwFloat3[SumMeanVar] += sumDir * sumMeanVar;
+        rwFloat3[SumWeightMean] += sumDir * sumWeightMean;
+        rwFloat3[SumWeightMean2] += sumDir * sumWeightMean2;
+    }
+}

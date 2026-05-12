@@ -1,0 +1,222 @@
+#pragma kernel UpdateMap
+#pragma kernel FillMeans
+#pragma kernel FillCoeffs
+#pragma kernel FillMask
+#pragma kernel Box
+#pragma kernel Downsample
+
+#include "Util.cginc"
+#include "Assets/Shaders/Depth/DepthUtil.cginc"
+
+RWByteAddressBuffer shadowMap;
+StructuredBuffer<float3> lightWorldPos;
+
+
+StructuredBuffer<float3> guidanceImage;
+StructuredBuffer<float> greyscaleImage;
+StructuredBuffer<float4> src;
+RWStructuredBuffer<float> destImage;
+RWStructuredBuffer<float4> dest;
+RWTexture2D<float> shadowMask;
+
+uint imageWidth;
+uint imageHeight;
+
+float epsilon;
+uint lightIdx;
+uint lightCount;
+float alpha;
+uint shadowMapRes;
+
+float ShadowDist(uint idx)
+{
+    return asfloat(shadowMap.Load(idx * 4));
+}
+
+void AtomicSmoothMin(RWByteAddressBuffer buffer, const uint index, const float value)
+{
+    uint byteOffset = index * 4;
+    uint current = buffer.Load(byteOffset);
+    float target = value;
+
+    [allow_uav_condition]
+    while (target < asfloat(current))
+    {
+        uint compare = current;
+        target = value * alpha + asfloat(current) * (1 - alpha);
+        buffer.InterlockedCompareExchange(byteOffset, compare, asuint(target), current);
+    }
+}
+
+uint FlattenLightDir(float3 n, uint res)
+{
+    float2 shadowMapUV = EncodeNormal(n.xzy) * 0.5 + 0.5;
+    uint2 shadowCoord = clamp(uint2(shadowMapUV * res), 0, res - 1);
+    return shadowCoord.y * res + shadowCoord.x;
+}
+
+void UpdateOcclusion(uint2 coord, uint lightIdx, uint eyeIndex)
+{
+    float4 worldPos = DepthScreenToWorld(coord, eyeIndex);
+
+    // too close to camera (might be a hand / body)
+    if (worldPos.w < 1)
+        return;
+
+    float3 lightDisp = worldPos.xyz - lightWorldPos[lightIdx];
+
+    uint idx = shadowMapRes * shadowMapRes * lightIdx + FlattenLightDir(normalize(lightDisp), shadowMapRes);
+
+    float dist = length(lightDisp);
+
+    // not a lamp shade
+    if (dist > 0.5)
+        AtomicSmoothMin(shadowMap, idx, dist);
+}
+
+[numthreads(GroupSize, 1, 1)]
+void UpdateMap(uint id : SV_DispatchThreadID)
+{
+    if (id.x >= _Depth_Width * _Depth_Height)
+        return;
+
+    uint2 coord = RemDiv(id.x, _Depth_Width);
+
+    for (uint i = 0; i < lightCount; ++i)
+    {
+        UpdateOcclusion(coord, i, 0);
+        UpdateOcclusion(coord, i, 1);
+    }
+}
+
+#define BOX_RADIUS 16
+
+[numthreads(GroupSize, 1, 1)]
+void Box(const uint id : SV_DispatchThreadID)
+{
+    uint2 size = uint2(imageWidth, imageHeight) / 2;
+    if (id.x >= size.x * size.y)
+        return;
+
+    int2 coord;
+    coord.y = id.x / size.x;
+    uint offset = coord.y * size.x;
+    coord.x = id.x - offset;
+
+    float4 sum = 0.0f;
+
+    for (int dx = -BOX_RADIUS; dx <= BOX_RADIUS; dx++)
+    {
+        uint x = clamp(coord.x + dx, 0, size.x);
+        sum += src[offset + x];
+    }
+
+    dest[coord.x * size.y + coord.y] = sum / (2 * BOX_RADIUS);
+}
+
+[numthreads(GroupSize, 1, 1)]
+void Downsample(const uint id : SV_DispatchThreadID)
+{
+    if (id.x >= _PCAPI_Width * _PCAPI_Height / 4)
+        return;
+
+    uint2 coord = RemDiv(id.x, _PCAPI_Width / 2) * 2;
+
+    uint idx0 = coord.y * _PCAPI_Width + coord.x;
+    uint idx1 = coord.y * _PCAPI_Width + coord.x + 1;
+    uint idx2 = (coord.y + 1) * _PCAPI_Width + coord.x;
+    uint idx3 = (coord.y + 1) * _PCAPI_Width + coord.x + 1;
+
+    float3 colour0 = guidanceImage[idx0];
+    float3 colour1 = guidanceImage[idx1];
+    float3 colour2 = guidanceImage[idx2];
+    float3 colour3 = guidanceImage[idx3];
+
+    float3 colour = (colour0 + colour1 + colour2 + colour3) * 0.25;
+
+    float greyscale = dot(colour, float3(0.2126, 0.7152, 0.0722));
+
+    destImage[id.x] = greyscale;
+}
+
+float SampleShadowMapFiltered(uint lightIdx, float3 lightDir)
+{
+    uint res = shadowMapRes;
+    uint offset = lightIdx * res * res;
+    float2 shadowMapUV = EncodeNormal(lightDir.xzy) * 0.5 + 0.5;
+
+    float2 coordCont = shadowMapUV * res;
+    uint2 coord = coordCont;
+    float2 frac = coordCont - coord;
+
+    uint2 coord00 = clamp(coord, 0, res - 1);
+    uint2 coord10 = clamp(coord + uint2(1, 0), 0, res - 1);
+    uint2 coord01 = clamp(coord + uint2(0, 1), 0, res - 1);
+    uint2 coord11 = clamp(coord + uint2(1, 1), 0, res - 1);
+
+    float depth00 = ShadowDist(offset + coord00.y * res + coord00.x);
+    float depth10 = ShadowDist(offset + coord10.y * res + coord10.x);
+    float depth01 = ShadowDist(offset + coord01.y * res + coord01.x);
+    float depth11 = ShadowDist(offset + coord11.y * res + coord11.x);
+
+    float minDepth = min(min(min(depth00, depth10), depth01), depth11);
+    depth00 = depth00 > 1E4 ? minDepth : depth00;
+    depth10 = depth10 > 1E4 ? minDepth : depth10;
+    depth01 = depth01 > 1E4 ? minDepth : depth01;
+    depth11 = depth11 > 1E4 ? minDepth : depth11;
+
+    float depth0 = lerp(depth00, depth10, frac.x);
+    float depth1 = lerp(depth01, depth11, frac.x);
+    return lerp(depth0, depth1, frac.y);
+}
+
+[numthreads(GroupSize, 1, 1)]
+void FillMeans(uint id : SV_DispatchThreadID)
+{
+    if (id.x >= _PCAPI_Width * _PCAPI_Height / 4)
+        return;
+
+    const uint eyeIndex = 0;
+
+    uint2 coord = RemDiv(id.x, _PCAPI_Width / 2) * 2;
+
+    float2 depthCoord = PCAPIToDepthScreen(coord, eyeIndex);
+
+    float4 worldPos = DepthScreenToWorld(depthCoord, eyeIndex);
+    float3 lightDisp = worldPos.xyz - lightWorldPos[lightIdx];
+
+    float colour = greyscaleImage[id.x];
+    float shadowDist = SampleShadowMapFiltered(lightIdx, normalize(lightDisp));
+    float shadow = saturate((length(lightDisp) - shadowDist) / 0.3);
+
+    dest[id.x] = float4(colour * shadow, colour, shadow, colour * colour);
+}
+
+[numthreads(GroupSize, 1, 1)]
+void FillCoeffs(uint id : SV_DispatchThreadID)
+{
+    if (id.x >= _PCAPI_Width * _PCAPI_Height / 4)
+        return;
+
+    // https://en.wikipedia.org/wiki/Guided_filter#Algorithm
+
+    float4 means = src[id.x];
+    float var = max(0, means.w - means.y * means.y);
+    float a = (means.x - means.y * means.z) / (var + epsilon);
+    float b = means.z - a * means.y;
+
+    dest[id.x] = float4(a, b, 0, 0);
+}
+
+[numthreads(GroupSize, 1, 1)]
+void FillMask(uint id : SV_DispatchThreadID)
+{
+    if (id.x >= _PCAPI_Width * _PCAPI_Height / 4)
+        return;
+
+    float colour = greyscaleImage[id.x];
+
+    float2 coeffs = src[id.x].xy;
+
+    shadowMask[RemDiv(id.x, _PCAPI_Width / 2)] = pow(saturate(coeffs.x * colour + coeffs.y), 2);
+}

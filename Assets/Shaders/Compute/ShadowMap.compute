@@ -1,0 +1,101 @@
+#pragma kernel InitShadowMap
+#pragma kernel ClearBuffer
+#pragma kernel UpdateMap
+#pragma kernel CopyToTexture
+
+#pragma use_dxc
+#pragma require wavebasic
+
+#include "Assets/Shaders/PointCloud/VoxelConeUtil.cginc"
+#include "Assets/Shaders/Occlusion/CubeMapUtil.cginc"
+
+RWTexture2DArray<float> shadowMap;
+RWByteAddressBuffer rawDistances;
+
+#define SHADOW_RANGE 10.0f
+float3 lightPos;
+uint shadowMapRes;
+
+void AtomicMin(RWByteAddressBuffer buffer, const uint index, const float value)
+{
+    uint byteOffset = index * 4;
+    uint current = buffer.Load(byteOffset);
+    float target = value;
+
+    [allow_uav_condition]
+    while (target < asfloat(current))
+    {
+        uint compare = current;
+        buffer.InterlockedCompareExchange(byteOffset, compare, asuint(target), current);
+    }
+}
+
+[numthreads(GroupSize, 1, 1)]
+void InitShadowMap(uint id : SV_DispatchThreadID)
+{
+    if (id.x >= shadowMapRes * shadowMapRes * 6)
+        return;
+
+    uint3 coord = RemDiv3(id.x, uint2(shadowMapRes, shadowMapRes));
+    shadowMap[coord] = SHADOW_RANGE;
+}
+
+[numthreads(GroupSize, 1, 1)]
+void ClearBuffer(uint id : SV_DispatchThreadID)
+{
+    if (id.x >= shadowMapRes * shadowMapRes * 6)
+        return;
+
+    rawDistances.Store(id.x * 4, asuint(9999.0f));
+}
+
+[numthreads(GroupSize, 1, 1)]
+void UpdateMap(uint id : SV_DispatchThreadID)
+{
+    if (id.x >= _Depth_Width * _Depth_Height)
+        return;
+
+    const uint laneCount = WaveGetLaneCount();
+    const uint laneIdx = WaveGetLaneIndex();
+    const uint eyeIndex = 0;
+
+    uint tileIdx = (id.x - laneIdx) / laneCount;
+    uint2 subtile = RemDiv(laneIdx, 8);
+    uint2 tileCoord = RemDiv(tileIdx, _Depth_Width / 8);
+    uint2 depthCoord = tileCoord * uint2(8, laneCount / 8) + subtile;
+
+    float3 position = DepthScreenToWorld(depthCoord, eyeIndex).xyz;
+    float3 disp = position - lightPos;
+    float3 avgDisp = WaveActiveSum(disp) / laneCount;
+
+    if (WaveIsFirstLane())
+    {
+        float3 uvw = CubeUVW(avgDisp);
+        uint2 pixel = uint2(uvw.xy * uint2(shadowMapRes, shadowMapRes));
+        uint face = uint(uvw.z);
+
+        uint idx = (face * shadowMapRes + pixel.y) * shadowMapRes + pixel.x;
+        AtomicMin(rawDistances, idx, length(avgDisp));
+    }
+}
+
+[numthreads(GroupSize, 1, 1)]
+void CopyToTexture(uint id : SV_DispatchThreadID)
+{
+    if (id.x >= shadowMapRes * shadowMapRes * 6)
+        return;
+
+    uint3 coord = RemDiv3(id.x, uint2(shadowMapRes, shadowMapRes));
+    float newDist = asfloat(rawDistances.Load(id.x * 4));
+
+    float curDist = shadowMap[coord];
+
+    if (newDist > SHADOW_RANGE)
+        newDist = min(lerp(curDist, SHADOW_RANGE, 0.1f), SHADOW_RANGE);
+
+    float3 dir = CubeDir(coord);
+    float3 curPos = lightPos + dir * curDist;
+
+    if (newDist < curDist || IsOnDepthScreen(curPos, 0))
+        shadowMap[coord] = newDist;
+}

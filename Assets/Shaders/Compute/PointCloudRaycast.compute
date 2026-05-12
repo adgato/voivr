@@ -1,0 +1,250 @@
+#pragma kernel DrawRaycast
+#pragma kernel ClearForeground
+
+#pragma use_dxc
+#pragma require wavebasic
+
+#include "Assets/Shaders/Depth/DepthUtil.cginc"
+#include "PointCloudUtil.cginc"
+
+float4x4 _WorldToRoom;
+
+float3 raycastStart;
+float3 raycastEnd;
+
+struct RaycastData
+{
+    float3 enter;
+    uint ptr;
+    float3 exit;
+};
+
+struct RaycastExtraData
+{
+    float3 enter;
+    uint ptr;
+    float3 exit;
+    uint coarseIdx;
+};
+
+groupshared uint raycastPrefix[GroupSize];
+groupshared RaycastData raycastResumeData[GroupSize];
+groupshared RaycastExtraData raycastExtraResumeData[GroupSize];
+
+[numthreads(GroupSize, 1, 1)]
+void DrawRaycast(uint id : SV_DispatchThreadID, uint tid : SV_GroupThreadID)
+{
+    const uint laneCount = WaveGetLaneCount();
+
+    if (id.x >= laneCount)
+        return;
+
+    const uint sharedOffset = tid.x / laneCount * laneCount;
+    const uint laneIndex = WaveGetLaneIndex();
+
+    uint3 roomSize = uint3(roomSizeX, roomSizeY, roomSizeZ);
+
+    float3 startGridPos = mul(_WorldToRoom, float4(raycastStart, 1)).xyz * roomSize;
+    float3 endGridPos = mul(_WorldToRoom, float4(raycastEnd, 1)).xyz * roomSize;
+    float3 rayDisp = endGridPos - startGridPos;
+    float3 padding = normalize(rayDisp) * 0.001;
+
+    int3 totalManhat = abs(int3(startGridPos) - int3(endGridPos));
+    int2 preManhat = int2(totalManhat.x, totalManhat.x + totalManhat.y);
+    uint numVoxels = preManhat.y + totalManhat.z + 1;
+
+    uint numIters = (numVoxels + laneCount - 1) / laneCount;
+    uint last = min(laneCount - 1, numVoxels - 1);
+
+    RaycastData raycastData;
+
+    for (uint i = 0; i < numIters; ++i)
+    {
+        uint coarseGrid = i * laneCount + laneIndex;
+        uint numFineVoxels = 0;
+
+        if (coarseGrid < numVoxels)
+        {
+            int3 coarseHitPos = coarseGrid == 0 ? int3(startGridPos) : VoxelRaycast(startGridPos, rayDisp, preManhat, coarseGrid - 1);
+
+            uint coarseHitIdx = RoomToCoarseIndex(float3(coarseHitPos + 0.5) / roomSize);
+            uint ptr = voxels[coarseHitIdx];
+
+            if (ptr == VX_BAD_MAX)
+                ptr = AllocateVoxel(coarseHitIdx);
+
+            if (ptr != VX_BAD_MAX)
+            {
+                float3 hitCorner = startGridPos - coarseHitPos - padding;
+                float2 entryExit = VoxelEntryExit(startGridPos, rayDisp, coarseHitPos);
+
+                raycastData.enter = (hitCorner + entryExit.x * rayDisp) * VX_SIZE + 1;
+                raycastData.exit = (hitCorner + entryExit.y * rayDisp) * VX_SIZE + 1;
+                raycastData.ptr = ptr;
+
+                int3 manhatten = abs(int3(raycastData.enter) - int3(raycastData.exit));
+                numFineVoxels = manhatten.x + manhatten.y + manhatten.z;
+
+                raycastResumeData[sharedOffset + laneIndex] = raycastData;
+            }
+        }
+
+        raycastPrefix[sharedOffset + laneIndex] = WavePrefixSum(numFineVoxels) + numFineVoxels;
+
+        uint totalFineVoxels = raycastPrefix[sharedOffset + last];
+
+        int coarseIdx = 0;
+        for (uint j = laneIndex; j < totalFineVoxels; j += laneCount)
+        {
+            int upper = last;
+            while (coarseIdx <= upper)
+            {
+                int mid = (coarseIdx + upper) / 2;
+                if (raycastPrefix[sharedOffset + mid] > j) upper = mid - 1;
+                else coarseIdx = mid + 1;
+            }
+
+            uint fineGrid = j - (coarseIdx == 0 ? 0 : raycastPrefix[sharedOffset + coarseIdx - 1]);
+
+            raycastData = raycastResumeData[sharedOffset + coarseIdx];
+            int3 manhatten = abs(int3(raycastData.enter) - int3(raycastData.exit));
+            manhatten.y += manhatten.x;
+
+            int3 fineHitPos = VoxelRaycast(raycastData.enter, raycastData.exit - raycastData.enter, manhatten.xy, fineGrid) - 1;
+            uint fineIdx = (fineHitPos.z * VX_SIZE + fineHitPos.y) * VX_SIZE + fineHitPos.x;
+            uint voxelIdx = raycastData.ptr * VX_VOLUME + fineIdx;
+
+            VoxelData data;
+            data.colour = float3(frac(0.5 + coarseIdx * 0.7), frac(0.3 + coarseIdx * 0.5), frac(0.7 + coarseIdx * 0.3));
+            data.count = 1;
+            StoreVoxelData(voxelIdx, data);
+
+            coarseIdx = WaveReadLaneAt(coarseIdx, laneCount - 1);
+        }
+    }
+}
+
+[numthreads(GroupSize, 1, 1)]
+void ClearForeground(uint id : SV_DispatchThreadID, uint tid : SV_GroupThreadID)
+{
+    const uint laneCount = WaveGetLaneCount();
+    uint idx = id.x / laneCount;
+
+    if (!IsDirty(idx))
+        return;
+
+    VoxelData normaliseData = LoadVoxelData(idx);
+    if (normaliseData.count >= VX_SOLID_COUNT * 2)
+    {
+        float scale = float(VX_SOLID_COUNT) / float(normaliseData.count);
+        normaliseData.colour *= scale;
+        normaliseData.count = VX_SOLID_COUNT;
+        StoreVoxelData(idx, normaliseData);
+    }
+
+    const uint sharedOffset = tid.x / laneCount * laneCount;
+    const uint laneIndex = WaveGetLaneIndex();
+    const uint eyeIndex = 0;
+
+    uint3 roomSize = uint3(roomSizeX, roomSizeY, roomSizeZ);
+
+    uint vidx = idx / VX_VOLUME;
+    uint2 key;
+    key.x = invMap[vidx];
+    key.y = idx - vidx * VX_VOLUME;
+
+    float3 eyePos = _Depth_EyeToWorld[eyeIndex]._m03_m13_m23;
+
+    float3 startGridPos = IndexToRoom(key) * roomSize;
+    float3 endGridPos = mul(_WorldToRoom, float4(eyePos, 1)).xyz * roomSize;
+    float3 rayDisp = endGridPos - startGridPos;
+
+    float3 eyeForward = _Depth_EyeToWorld[eyeIndex]._m02_m12_m22;
+    float3 roomForward = normalize(mul((float3x3)_WorldToRoom, eyeForward) * roomSize);
+    float3 rayDir = normalize(rayDisp);
+    float cosAngle = saturate(1 + dot(roomForward, rayDir));
+    float rayLength = length(rayDisp);
+    float startMargin = cosAngle * rayLength;
+
+    rayDisp = rayDir * (rayLength - startMargin);
+    startGridPos += rayDir * startMargin;
+
+    float3 padding = normalize(rayDisp) * 0.001;
+
+    int3 totalManhat = abs(int3(startGridPos) - int3(endGridPos));
+    int2 preManhat = int2(totalManhat.x, totalManhat.x + totalManhat.y);
+    int numVoxels = preManhat.y + totalManhat.z + 1;
+
+    uint numIters = (numVoxels + laneCount - 1) / laneCount;
+    uint last = min(laneCount - 1, numVoxels - 1);
+
+    RaycastData raycastData;
+
+
+    for (uint i = 0; i < numIters; ++i)
+    {
+        uint coarseGrid = i * laneCount + laneIndex;
+        int numFineVoxels = 0;
+
+        if (coarseGrid < numVoxels)
+        {
+            int3 coarseHitPos = coarseGrid == 0 ? int3(startGridPos) : VoxelRaycast(startGridPos, rayDisp, preManhat, coarseGrid - 1);
+
+            uint coarseHitIdx = RoomToCoarseIndex(float3(coarseHitPos + 0.5) / roomSize);
+            uint ptr = voxels[coarseHitIdx];
+
+            if (ptr != VX_BAD_MAX)
+            {
+                float3 hitCorner = startGridPos - coarseHitPos - padding;
+                float2 entryExit = VoxelEntryExit(startGridPos, rayDisp, coarseHitPos);
+
+                raycastData.enter = (hitCorner + entryExit.x * rayDisp) * VX_SIZE + 1;
+                raycastData.exit = (hitCorner + entryExit.y * rayDisp) * VX_SIZE + 1;
+                raycastData.ptr = ptr;
+
+                int3 manhatten = abs(int3(raycastData.enter) - int3(raycastData.exit));
+                numFineVoxels = manhatten.x + manhatten.y + manhatten.z;
+
+                raycastResumeData[sharedOffset + laneIndex] = raycastData;
+            }
+        }
+
+        raycastPrefix[sharedOffset + laneIndex] = WavePrefixSum(numFineVoxels) + numFineVoxels;
+
+        uint totalFineVoxels = raycastPrefix[sharedOffset + last];
+
+        int coarseIdx = 0;
+        for (uint j = laneIndex; j < totalFineVoxels; j += laneCount)
+        {
+            int upper = last;
+            while (coarseIdx <= upper)
+            {
+                int mid = (coarseIdx + upper) / 2;
+                if (raycastPrefix[sharedOffset + mid] > j) upper = mid - 1;
+                else coarseIdx = mid + 1;
+            }
+
+            uint fineGrid = j - (coarseIdx == 0 ? 0 : raycastPrefix[sharedOffset + coarseIdx - 1]);
+
+            raycastData = raycastResumeData[sharedOffset + coarseIdx];
+            int3 manhatten = abs(int3(raycastData.enter) - int3(raycastData.exit));
+            manhatten.y += manhatten.x;
+
+            int3 fineHitPos = VoxelRaycast(raycastData.enter, raycastData.exit - raycastData.enter, manhatten.xy, fineGrid) - 1;
+            uint fineIdx = (fineHitPos.z * VX_SIZE + fineHitPos.y) * VX_SIZE + fineHitPos.x;
+            uint voxelIdx = raycastData.ptr * VX_VOLUME + fineIdx;
+
+            if (!IsDirty(voxelIdx))
+            {
+                VoxelData clear = LoadVoxelData(voxelIdx);
+                uint newCount = uint(clear.count * 0.9);
+                float scale = newCount == 0 ? 0 : float(newCount) / float(clear.count);
+                clear.colour *= scale;
+                clear.count = newCount;
+                StoreVoxelData(voxelIdx, clear);
+            }
+
+            coarseIdx = WaveReadLaneAt(coarseIdx, laneCount - 1);
+        }
+    }
+}

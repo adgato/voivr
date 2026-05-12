@@ -1,0 +1,97 @@
+#pragma kernel SumTriangles
+
+#pragma use_dxc
+#pragma require wavebasic
+
+#include "IndirectState.cginc"
+#include "Util.cginc"
+#include "Assets/Shaders/ToneMapUtil.cginc"
+
+struct TriangleData
+{
+    float2 v1;
+    float2 v2;
+    float2 v3;
+    int index;
+};
+
+uint imageWidth;
+uint imageHeight;
+float3 blackOffset;
+float alpha;
+
+StructuredBuffer<TriangleData> triangleData;
+
+StructuredBuffer<float3> sample;
+RWStructuredBuffer<float3> dest;
+
+float Det(float2 a, float2 b) { return a.x * b.y - a.y * b.x; }
+
+// assuming subgroupsize <= 64. its 64 on Quest 3.
+groupshared float4 groupData[64];
+
+void ShareWithGroup(float4 sum, uint tidx, uint waveid, float4 reset)
+{
+    if (waveid == 0 && tidx >= ReduceGroupSize / WaveGetLaneCount())
+        groupData[tidx] = reset;
+
+    if (WaveIsFirstLane())
+        groupData[waveid] = sum;
+}
+
+[numthreads(ReduceGroupSize, 1, 1)]
+void SumTriangles(uint id : SV_DispatchThreadID, uint tid : SV_GroupThreadID, uint gid : SV_GroupID)
+{
+    TriangleData data = triangleData[gid.x];
+
+    uint2 shape = uint2(imageWidth, imageHeight);
+    uint2 minv = clamp(floor(shape * min(min(data.v1, data.v2), data.v3)), 0, shape);
+    uint2 maxv = clamp(ceil(shape * max(max(data.v1, data.v2), data.v3)), 0, shape);
+
+    uint2 diff = maxv - minv;
+    uint size = diff.x * diff.y;
+
+    float2 v12 = data.v1 - data.v2;
+    float2 v23 = data.v2 - data.v3;
+    float2 v31 = data.v3 - data.v1;
+
+    float4 col = 0;
+
+    float3 gain = rFloat3[NoiseAlpha];
+
+    for (uint i = tid.x; i < size; i += ReduceGroupSize)
+    {
+        uint2 coord = minv + RemDiv(i, diff);
+
+        // https://stackoverflow.com/questions/2049582/how-to-determine-if-a-point-is-in-a-2d-triangle
+        float2 v0 = (coord + 0.5f) / shape;
+
+        float3 d;
+        d.x = Det(v0 - data.v2, v12);
+        d.y = Det(v0 - data.v3, v23);
+        d.z = Det(v0 - data.v1, v31);
+
+        if (!any(d < 0) || !any(d > 0))
+            col += float4(PCAPIToneMapInv(sample[coord.y * imageWidth + coord.x]), 1);
+    }
+
+    uint waveid = tid.x / WaveGetLaneCount();
+    float4 sum = WaveActiveSum(col);
+    ShareWithGroup(sum, tid.x, waveid, 0);
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (waveid == 0)
+    {
+        sum = WaveActiveSum(groupData[tid.x]);
+        if (tid.x == 0 && sum.a > 0)
+        {
+            float area = 0.5f * abs(Det(v12 * shape, v31 * shape));
+
+            float3 mean = sum.rgb / sum.a;
+            float t = saturate(1 - pow(1 - alpha, sum.a / area));
+
+            dest[data.index] = lerp(dest[data.index], mean, t);
+        }
+    }
+}

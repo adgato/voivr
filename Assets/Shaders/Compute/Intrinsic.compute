@@ -1,0 +1,70 @@
+#pragma kernel TestWaveIntrinsics
+#pragma kernel Fill3DTexture
+#pragma kernel Sample3DTexture
+#pragma use_dxc
+#pragma require wavebasic
+
+// Input buffer with values to sum
+RWStructuredBuffer<float> InputBuffer;
+
+// Output buffer - one sum per wave
+RWStructuredBuffer<float> WaveSums;
+
+// Debug buffer to store wave info
+RWStructuredBuffer<uint> DebugInfo;
+
+// 3D Texture test resources
+RWTexture3D<float4> VoxelTexture;
+RWStructuredBuffer<float4> ResultBuffer;
+int3 TextureSize;
+
+[numthreads(64, 1, 1)]
+void TestWaveIntrinsics(uint3 dispatchThreadID : SV_DispatchThreadID,
+                        uint3 groupThreadID : SV_GroupThreadID,
+                        uint groupIndex : SV_GroupIndex)
+{
+    uint threadID = dispatchThreadID.x;
+
+    int expr = WaveGetLaneIndex() % 4;
+    int sum = 0;
+    int value = WaveGetLaneIndex();
+
+    int laneCount = WaveGetLaneCount();
+    bool done = false;
+
+    for (uint i = 0; !done && i < laneCount; ++i)
+    {
+        if (WaveReadLaneAt(expr, i) == expr)
+        {
+            sum = WaveReadLaneFirst(value);
+            done = true;
+        }
+    }
+
+    InputBuffer[threadID] = sum;
+}
+
+[numthreads(8, 8, 8)]
+void Fill3DTexture(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= TextureSize))
+        return;
+
+    // Create a gradient pattern based on position
+    float3 uv = float3(id) / float3(TextureSize);
+    float4 color = float4(uv.x, uv.y, uv.z, 1.0);
+
+    VoxelTexture[id] = color;
+}
+
+[numthreads(1, 1, 1)]
+void Sample3DTexture(uint3 id : SV_DispatchThreadID)
+{
+    // Sample from 4 different locations in the texture
+    int3 size = TextureSize;
+
+    ResultBuffer[0] = VoxelTexture[int3(0, 0, 0)];
+    ResultBuffer[1] = VoxelTexture[int3(size.x / 2, size.y / 2, size.z / 2)];
+    ResultBuffer[2] = VoxelTexture[int3(size.x - 1, 0, 0)];
+    ResultBuffer[3] = VoxelTexture[int3(0, size.y - 1, size.z - 1)];
+}

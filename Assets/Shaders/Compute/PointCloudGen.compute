@@ -1,0 +1,377 @@
+#pragma kernel SetIndirectArgs
+#pragma kernel RecordPositions
+#pragma kernel UpdateVoxels
+#pragma kernel FillBaseMips
+#pragma kernel ClearStatus
+#pragma kernel ClearVoxelMipMap
+#pragma kernel ReduceFineMip
+#pragma kernel ExpandBorders
+
+#pragma use_dxc
+#pragma require wavebasic
+
+#include "Assets/Shaders/Depth/DepthUtil.cginc"
+#include "PointCloudUtil.cginc"
+#include "Assets/Shaders/ToneMapUtil.cginc"
+
+RWTexture3D<float4> _CoarseVoxelMips;
+RWTexture3D<float4> _FineVoxelMips;
+
+Texture3D srcMip;
+RWTexture3D<float4> dstMip;
+uint mipInnerSize;
+
+float4x4 _RoomToWorld;
+float4x4 _WorldToRoom;
+
+float4 hsvlAdjust;
+float3 lightPos;
+
+uint stepSize;
+uint offset;
+
+uint removePointLight;
+uint justSaturated;
+float3 saturatedLinearColour;
+
+RWStructuredBuffer<float2x3> voxelPoints;
+RWStructuredBuffer<uint> graphicsIndirectArgs;
+StructuredBuffer<float3> image;
+
+RWStructuredBuffer<float3> updateBasisPoints;
+RWStructuredBuffer<float3> updateBasisNormals;
+
+#define CubeGroupSize 4
+
+// assuming subgroupsize <= 64. its 64 on Quest 3.
+groupshared float4 groupData[64];
+
+void ShareWithGroup(float4 sum, uint tidx, uint waveid, float4 reset)
+{
+    if (waveid == 0 && tidx >= VX_VOLUME / WaveGetLaneCount())
+        groupData[tidx] = reset;
+
+    if (WaveIsFirstLane())
+        groupData[waveid] = sum;
+}
+
+void AtomicAdd(const RWByteAddressBuffer buffer, const uint index, const float value)
+{
+    const uint byteOffset = index * 4;
+    uint current = buffer.Load(byteOffset);
+    uint compare;
+
+    [allow_uav_condition]
+    do
+    {
+        compare = current;
+        buffer.InterlockedCompareExchange(byteOffset, compare, asuint(asfloat(compare) + value), current);
+    }
+    while (compare != current);
+}
+
+void AtomicAdd3(const RWByteAddressBuffer buffer, const uint index, const float3 value)
+{
+    AtomicAdd(buffer, index, value.x);
+    AtomicAdd(buffer, index + 1, value.y);
+    AtomicAdd(buffer, index + 2, value.z);
+}
+
+[numthreads(1, 1, 1)]
+void SetIndirectArgs()
+{
+    uint numBlocks = writeVoxelCounters[VX_VOXEL_COUNT];
+    uint voxelCount = numBlocks * VX_VOLUME;
+    writeVoxelCounters[VX_INDIRECT_WAVE] = (voxelCount * WaveGetLaneCount() + GroupSize - 1) / GroupSize;
+    writeVoxelCounters[VX_INDIRECT_THREAD] = (voxelCount + GroupSize - 1) / GroupSize;
+    writeVoxelCounters[VX_INDIRECT_STATUS] = (voxelCount / 32 + GroupSize - 1) / GroupSize;
+    graphicsIndirectArgs[1] = voxelCount;
+
+    // padded mip dispatch sizes
+    writeVoxelCounters[VX_INDIRECT_BORDER0] = (numBlocks * (10 * 10 * 10 - 8 * 8 * 8) + GroupSize - 1) / GroupSize;
+    writeVoxelCounters[VX_INDIRECT_REDUCE1] = (numBlocks * 4 * 4 * 4 + GroupSize - 1) / GroupSize;
+    writeVoxelCounters[VX_INDIRECT_BORDER1] = (numBlocks * (6 * 6 * 6 - 4 * 4 * 4) + GroupSize - 1) / GroupSize;
+    writeVoxelCounters[VX_INDIRECT_REDUCE2] = (numBlocks * 2 * 2 * 2 + GroupSize - 1) / GroupSize;
+    writeVoxelCounters[VX_INDIRECT_BORDER2] = (numBlocks * (4 * 4 * 4 - 2 * 2 * 2) + GroupSize - 1) / GroupSize;
+}
+
+[numthreads(GroupSize, 1, 1)]
+void RecordPositions(uint id : SV_DispatchThreadID)
+{
+    if (id.x >= voxelCounters[VX_VOXEL_COUNT] * VX_VOLUME)
+        return;
+
+    uint vidx = id.x / VX_VOLUME;
+    uint2 key;
+    key.x = invMap[vidx];
+    key.y = id.x - vidx * VX_VOLUME;
+
+    float3 roomPos = IndexToRoom(key);
+
+    VoxelData voxel = LoadVoxelData(id.x);
+
+    float3 rawColour = voxel.colour / voxel.count;
+
+    float3 colour = max(0, rawColour - 20) * saturatedLinearColour + min(rawColour, 20);
+    // float3 colour = voxel.count < VX_SOLID_COUNT ? -1 : rawColour;
+    voxelPoints[id.x] = voxel.count < VX_SOLID_COUNT ? -1 : float2x3(roomPos, PCAPIToneMap(colour));
+}
+
+[numthreads(GroupSize, 1, 1)]
+void ClearStatus(uint id : SV_DispatchThreadID)
+{
+    if (id.x >= voxelCounters[VX_VOXEL_COUNT] * (VX_VOLUME / 32))
+        return;
+
+    writeVoxelStatus[id.x] = 0;
+}
+
+[numthreads(GroupSize, 1, 1)]
+void UpdateVoxels(uint id : SV_DispatchThreadID)
+{
+    if (id.x >= _PCAPI_Width * _PCAPI_Height / (stepSize * stepSize))
+        return;
+
+    const uint laneCount = WaveGetLaneCount();
+    const uint laneIdx = WaveGetLaneIndex();
+
+    uint tileIdx = (id.x - laneIdx) / laneCount;
+    uint2 subtile = RemDiv(laneIdx, 8);
+
+    uint2 tileCoord = RemDiv(tileIdx, _PCAPI_Width / (stepSize * 8));
+    uint2 reducedCoord = tileCoord * uint2(8, laneCount / 8) + subtile;
+    uint2 coord = reducedCoord * stepSize + RemDiv(offset, stepSize);
+
+    const uint eyeIndex = 0;
+
+    float2 depthCoord = PCAPIToDepthScreen(coord, eyeIndex);
+
+    float3 normal = DepthScreenToWorldNormal(depthCoord, eyeIndex);
+
+    if (dot(normal, normal) < 0.5)
+        return;
+
+    float3 worldPos = DepthScreenToWorld(depthCoord, eyeIndex).xyz;
+    float3 lightDisp = lightPos - worldPos;
+    // float3 specDir = -lightDisp + 2 * dot(normal, lightDisp) * normal;
+    // float3 eyeForward = _Depth_EyeToWorld[eyeIndex]._m02_m12_m22;
+    // float specStrength = max(0, -dot(normalize(specDir), eyeForward));
+    // float maxCol = specStrength > 0 ? 1 - pow(specStrength, 64) : 1;
+
+    float3 rawColour = image[coord.y * _PCAPI_Width + coord.x];
+    float3 colour = removePointLight && dot(lightDisp, lightDisp) < 0.5 ? 0 : rawColour;
+
+    const float saturatedColour = 500.0 / 501.0;
+
+    colour = PCAPIToneMapInv(min(colour, saturatedColour));
+
+    float3 roomPos = saturate(mul(_WorldToRoom, float4(worldPos, 1)));
+    uint2 keys = RoomToIndex(roomPos);
+
+    uint vidx = voxels[keys.x];
+    if (vidx == VX_BAD_MAX)
+    {
+        vidx = AllocateVoxelWave(keys.x);
+
+        // can happen under bad contention
+        if (vidx == VX_BAD_MAX)
+            return;
+    }
+
+    uint idx = vidx * VX_VOLUME + keys.y;
+
+    uint totalMatch = 1;
+    float3 sumColour = colour;
+    bool leader = true;
+    bool loop = true;
+
+    while (loop)
+        if (WaveReadLaneFirst(idx) == idx)
+        {
+            totalMatch = WaveActiveCountBits(true);
+            sumColour = WaveActiveSum(colour);
+            leader = WaveIsFirstLane();
+            loop = false;
+        }
+    if (leader)
+    {
+        uint2 statIdx = RemDiv(idx, 32);
+        InterlockedOr(writeVoxelStatus[statIdx.y], 1 << statIdx.x);
+        AtomicAdd3(writeVoxelData, idx * 4, sumColour);
+        writeVoxelData.InterlockedAdd((idx * 4 + 3) * 4, totalMatch);
+    }
+}
+
+[numthreads(4, 4, 4)]
+void ClearVoxelMipMap(uint3 id : SV_DispatchThreadID)
+{
+    const uint3 roomSize = uint3(roomSizeX, roomSizeY, roomSizeZ);
+    if (any(id >= roomSize))
+        return;
+
+    _CoarseVoxelMips[id] = 0;
+}
+
+[numthreads(VX_VOLUME, 1, 1)]
+void FillBaseMips(uint id : SV_DispatchThreadID, uint tid : SV_GroupThreadID)
+{
+    VoxelData data = LoadVoxelData(id.x);
+    float filled = saturate(float(data.count) / float(VX_SOLID_COUNT));
+    float3 rawColour = filled > 0 ? data.colour / data.count : 0;
+
+    float3 colourMode;
+    if (justSaturated)
+        colourMode = max(0, rawColour - 20);
+    else
+        colourMode = max(0, rawColour - 20) * saturatedLinearColour + min(rawColour, 20) * (1 - justSaturated);
+
+    float4 colour = filled * float4(colourMode, 1);
+
+    uint block = id.x / VX_VOLUME;
+    uint3 coord = RemDiv3(tid.x, VX_SIZE);
+
+    dstMip[BlockTexelBase(block, VX_SIZE + 2) + coord + 1] = colour;
+
+    float4 sum = WaveActiveSum(colour);
+    uint waveid = tid.x / WaveGetLaneCount();
+    ShareWithGroup(sum, tid.x, waveid, 0);
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (waveid == 0)
+    {
+        sum = WaveActiveSum(groupData[tid.x]);
+        if (tid.x == 0)
+        {
+            uint key = invMap[block];
+            uint3 coord1 = RemDiv3(key, uint3(roomSizeX, roomSizeY, roomSizeZ));
+
+            _CoarseVoxelMips[coord1] = sum / VX_VOLUME;
+        }
+    }
+}
+
+[numthreads(GroupSize, 1, 1)]
+void ReduceFineMip(uint id : SV_DispatchThreadID)
+{
+    uint numBlocks = voxelCounters[VX_VOXEL_COUNT];
+    uint dstVolume = mipInnerSize * mipInnerSize * mipInnerSize;
+
+    uint block = id.x / dstVolume;
+    if (block >= numBlocks)
+        return;
+
+    uint localIdx = id.x - block * dstVolume;
+
+    uint srcStride = mipInnerSize * 2 + 2;
+    uint dstStride = mipInnerSize + 2;
+
+    uint3 dstCoord = RemDiv3(localIdx, mipInnerSize);
+    uint3 srcBase = BlockTexelBase(block, srcStride) + dstCoord * 2 + 1;
+
+    float4 sum = 0;
+    [unroll]
+    for (uint z = 0; z < 2; ++z)
+        [unroll]
+        for (uint y = 0; y < 2; ++y)
+            [unroll]
+            for (uint x = 0; x < 2; ++x)
+                sum += srcMip[srcBase + uint3(x, y, z)];
+
+    dstMip[BlockTexelBase(block, dstStride) + dstCoord + 1] = sum * 0.125;
+}
+
+// Map a linear border index to a padCoord within the padded block.
+// Border voxels = padded cube minus interior: P^3 - N^3 per block.
+// Decomposed as: bottom slab (P^2) + top slab (P^2) + N middle rings (2(P+N) each).
+uint3 BorderIdxToPadCoord(uint idx, uint P, uint N)
+{
+    uint slab = P * P;
+
+    // bottom slab: z = 0
+    if (idx < slab)
+        return uint3(idx % P, idx / P, 0);
+    idx -= slab;
+
+    // top slab: z = P - 1
+    if (idx < slab)
+        return uint3(idx % P, idx / P, P - 1);
+    idx -= slab;
+
+    // middle rings: z = 1..N, ring size = 2(P + N)
+    uint ringSize = 2 * (P + N);
+    uint layer = idx / ringSize;
+    uint r = idx - layer * ringSize;
+    uint z = layer + 1;
+
+    if (r < P)
+        return uint3(r, 0, z);
+    r -= P;
+
+    if (r < P)
+        return uint3(r, P - 1, z);
+    r -= P;
+
+    if (r < N)
+        return uint3(0, r + 1, z);
+    r -= N;
+
+    return uint3(P - 1, r + 1, z);
+}
+
+[numthreads(GroupSize, 1, 1)]
+void ExpandBorders(uint id : SV_DispatchThreadID)
+{
+    uint numBlocks = voxelCounters[VX_VOXEL_COUNT];
+    uint padSize = mipInnerSize + 2;
+    uint borderCount = padSize * padSize * padSize - mipInnerSize * mipInnerSize * mipInnerSize;
+
+    uint block = id.x / borderCount;
+    if (block >= numBlocks)
+        return;
+
+    uint borderIdx = id.x - block * borderCount;
+
+    uint3 padCoord = BorderIdxToPadCoord(borderIdx, padSize, mipInnerSize);
+    int3 localCoord = int3(padCoord) - 1;
+
+    // determine neighbor offset and source coordinate within neighbor
+    int3 neighborOffset = 0;
+    int3 srcCoord = localCoord;
+
+    [unroll]
+    for (uint i = 0; i < 3; ++i)
+    {
+        if (localCoord[i] < 0)
+        {
+            neighborOffset[i] = -1;
+            srcCoord[i] = int(mipInnerSize) - 1;
+        }
+        else if (localCoord[i] >= int(mipInnerSize))
+        {
+            neighborOffset[i] = 1;
+            srcCoord[i] = 0;
+        }
+    }
+
+    // look up neighbor block via room coordinates
+    uint3 roomSize = uint3(roomSizeX, roomSizeY, roomSizeZ);
+    uint roomKey = invMap[block];
+
+    uint3 roomCoord = RemDiv3(roomKey, roomSize.xy);
+
+    int3 neighborRoomCoord = int3(roomCoord) + neighborOffset;
+
+    float4 borderValue = 0;
+
+    if (all(neighborRoomCoord >= 0 && neighborRoomCoord < int3(roomSize)))
+    {
+        uint neighborKey = (uint(neighborRoomCoord.z) * roomSize.y + uint(neighborRoomCoord.y)) * roomSize.x + uint(neighborRoomCoord.x);
+        uint neighborBlock = voxels[neighborKey];
+
+        if (neighborBlock != VX_BAD_MAX)
+            borderValue = dstMip[BlockTexelBase(neighborBlock, padSize) + uint3(srcCoord) + 1];
+    }
+
+    dstMip[BlockTexelBase(block, padSize) + padCoord] = borderValue;
+}

@@ -1,0 +1,67 @@
+#pragma kernel PushSamples
+#pragma kernel AmbientLight
+
+#include "Assets/Shaders/ToneMapUtil.cginc"
+#include "Assets/Shaders/Depth/DepthUtil.cginc"
+#include "Assets/Shaders/PointCloud/VoxelConeUtil.cginc"
+
+struct SampleData
+{
+    float3 colour;
+    float3 normal;
+    float3 position;
+};
+
+StructuredBuffer<float3> image;
+RWStructuredBuffer<SampleData> sampleData;
+
+float4x4 _WorldToRoom;
+float4x4 _RoomToWorld;
+
+uint capacity;
+float4 targetBall;
+
+float3 position;
+float3 normal;
+
+uint justSaturated;
+
+[numthreads(GroupSize, 1, 1)]
+void PushSamples(uint id : SV_DispatchThreadID)
+{
+    if (id.x >= _PCAPI_Width * _PCAPI_Height)
+        return;
+
+    uint2 coord = RemDiv(id.x, _PCAPI_Width);
+
+    const uint eyeIndex = 0;
+    float2 depthCoord = PCAPIToDepthScreen(coord, eyeIndex);
+
+    SampleData data;
+    data.normal = DepthScreenToWorldNormal(depthCoord, eyeIndex);
+    data.position = DepthScreenToWorld(depthCoord, eyeIndex).xyz;
+
+    float3 disp = data.position - targetBall.xyz;
+    float dist = dot(disp, disp);
+
+    if (dist > targetBall.w * targetBall.w || dot(data.normal, data.normal) < 0.5)
+        return;
+
+    data.colour = PCAPIToneMapInv(image[id.x]);
+
+    sampleData[sampleData.IncrementCounter() % (capacity - 2) + 2] = data;
+}
+
+[numthreads(1, 1, 1)]
+void AmbientLight()
+{
+    SampleData data;
+    data.colour = 1;
+    data.position = mul(_WorldToRoom, float4(position, 1)).xyz * _RoomSize * VX_SIZE;
+    data.normal = normalize(mul(normal, (float3x3)_RoomToWorld).xyz / (_RoomSize * VX_SIZE));
+
+    if (dot(normal, normal) > 0.5)
+        data.colour = max(1e-3, VoxelConeDiffuse(data.position + 2 * data.normal, data.normal, 0.5, 0));
+
+    sampleData[justSaturated] = data;
+}
