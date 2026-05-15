@@ -8,6 +8,7 @@ Builds/
 .vsconfig
 *.csproj
 *.sln
+*.user
 /.utmp
 *.zip
 RuntimeActionBindings.json

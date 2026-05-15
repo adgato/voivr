@@ -234,7 +234,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 5fd700ea40c67b90d95bf6f31a37dd5a, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
-  serverUrl: ws://192.168.0.134:3000
+  serverUrl: ws://10.255.37.40:3000
 --- !u!4 &223363070
 Transform:
   m_ObjectHideFlags: 0
